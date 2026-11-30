@@ -448,6 +448,60 @@ function returnToRunnerTab() {
   });
 }
 
+// ─── Launchers (editors + terminals) ────────────────────────────────────
+// Editors come from config.ides; terminals are found on disk. Each gets its real macOS icon, converted once to PNG.
+
+const APP_DIRS = ['/Applications', path.join(os.homedir(), 'Applications'), '/Applications/Utilities', '/System/Applications', '/System/Applications/Utilities'];
+const TERMINALS = [
+  ['terminal', 'Terminal', 'Terminal'],
+  ['warp', 'Warp', 'Warp'],
+  ['iterm', 'iTerm', 'iTerm'],
+  ['ghostty', 'Ghostty', 'Ghostty'],
+  ['wezterm', 'WezTerm', 'WezTerm'],
+  ['kitty', 'kitty', 'kitty'],
+  ['alacritty', 'Alacritty', 'Alacritty'],
+  ['hyper', 'Hyper', 'Hyper'],
+  ['tabby', 'Tabby', 'Tabby']
+];
+const ICON_DIR = path.join(LOG_DIR, '.icons');
+
+/** Full path of an installed `<name>.app`, or null. */
+function appPath(name) {
+  for (const dir of APP_DIRS) {
+    const p = path.join(dir, `${name}.app`);
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+/** id → { label, app, path, terminal? } — only what is installed. Rebuilt on each /api/config, so new installs show up. */
+function launchers() {
+  const out = {};
+  for (const [id, ide] of Object.entries(config.ides || {})) {
+    const p = appPath(ide.app);
+    if (p) out[id] = { ...ide, path: p };
+  }
+  for (const [id, label, app] of TERMINALS) {
+    const p = appPath(app);
+    if (p) out[id] = { label, app, path: p, terminal: true };
+  }
+  return out;
+}
+
+/** PNG of an app's icon (cached under logs/.icons), or null if it has no .icns. */
+async function appIcon(id, appDir) {
+  const png = path.join(ICON_DIR, `${id}.png`);
+  if (fs.existsSync(png)) return png;
+  const r = await run('plutil', ['-extract', 'CFBundleIconFile', 'raw', path.join(appDir, 'Contents/Info.plist')]);
+  let name = r.ok ? r.stdout.trim() : 'AppIcon';
+  if (!name.endsWith('.icns')) name += '.icns';
+  const icns = path.join(appDir, 'Contents/Resources', name);
+  if (!fs.existsSync(icns)) return null;
+  fs.mkdirSync(ICON_DIR, { recursive: true });
+  const ok = (await run('sips', ['-s', 'format', 'png', '-Z', '96', icns, '--out', png])).ok;
+  return ok && fs.existsSync(png) ? png : null;
+}
+
 // ─── Git ────────────────────────────────────────────────────────────────
 
 /** cwd → { branch, added, deleted } — uncommitted changes (staged + unstaged) vs HEAD. */
@@ -921,7 +975,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && p === '/api/config') {
     return json(res, 200, {
       sections: config.sections,
-      ides: config.ides || {},
+      ides: Object.fromEntries(Object.entries(launchers()).map(([id, l]) => [id, { label: l.label, terminal: !!l.terminal }])),
       mongoSwitch: { ...SWITCH, targets: mongoTargets.map((s) => s.id) },
       services: config.services.map(({ cmd, env, ...rest }) => rest)
     });
@@ -961,11 +1015,20 @@ const server = http.createServer(async (req, res) => {
     return kick(res, stopAll(body.ids), 'Stop all');
   }
 
+  const iconMatch = p.match(/^\/api\/app-icon\/([\w-]+)$/);
+  if (req.method === 'GET' && iconMatch) {
+    const l = launchers()[iconMatch[1]];
+    const png = l && (await appIcon(iconMatch[1], l.path));
+    if (!png) return json(res, 404, { error: 'No icon' });
+    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'max-age=86400' });
+    return fs.createReadStream(png).pipe(res);
+  }
+
   const openMatch = p.match(/^\/api\/services\/([\w-]+)\/open\/([\w-]+)$/);
   if (req.method === 'POST' && openMatch) {
     const [, id, ideId] = openMatch;
     const svc = services.get(id);
-    const ide = (config.ides || {})[ideId];
+    const ide = launchers()[ideId];
     if (!svc || !svc.cwd) return json(res, 404, { error: `${id} has no project folder` });
     if (!ide) return json(res, 404, { error: `Unknown editor ${ideId}` });
     const r = await run('open', ['-a', ide.app, svc.cwd], { timeout: 15000 });

@@ -66,7 +66,9 @@ module.exports = {
   // tunnels reconnect after it. Set to false to only reconnect on network drops and log in yourself.
   hoopAutoLogin: true,
 
-  // Editors offered on every card with a `cwd` — opened with `open -a <app> <cwd>` (macOS app names).
+  // Editors offered on every card with a `cwd` — opened with `open -a <app> <cwd>` (macOS app names); ones not
+  // installed are hidden. Terminals need no entry: every installed one (Terminal, Warp, iTerm, Ghostty, …) is found
+  // automatically and offered from the terminal tile's menu.
   ides: {
     intellij: { label: 'IntelliJ', app: 'IntelliJ IDEA' },
     vscode: { label: 'VS Code', app: 'Visual Studio Code' }
