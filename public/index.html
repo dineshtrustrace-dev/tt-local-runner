@@ -639,6 +639,24 @@
       pre#log .warn { color: #fbbf24; }
       pre#log .ok { color: #4ade80; }
       pre#log .runner { color: #a5b4fc; }
+      pre#log > span.hot { background: rgba(139, 140, 255, 0.07); }
+      pre#log > span.flash { animation: lineflash 0.9s ease-out; }
+      @keyframes lineflash { from { background: rgba(74, 222, 128, 0.22); } to { background: transparent; } }
+      #log-copy.copied { color: #4ade80; border-color: rgba(74, 222, 128, 0.5); background: rgba(74, 222, 128, 0.1); }
+      /* One floating copy button that follows the hovered line (no per-line DOM cost on big logs). */
+      #line-copy {
+        position: absolute; right: 14px; z-index: 4; height: 22px; padding: 0 8px; gap: 5px;
+        border: 1px solid var(--log-border); border-radius: 7px; background: var(--log-bar); color: var(--log-muted);
+        font: 600 11px Inter, sans-serif; box-shadow: 0 4px 14px -4px rgba(0, 0, 0, 0.6);
+        transition: color 0.15s, border-color 0.15s, background 0.15s;
+      }
+      #line-copy[hidden] { display: none; }
+      #line-copy svg { width: 12px; height: 12px; }
+      #line-copy span { display: none; }
+      #line-copy:hover:not(:disabled), #line-copy.stack { color: var(--log-text); border-color: var(--accent); background: var(--log-bar); }
+      #line-copy:hover span, #line-copy.stack span, #line-copy.done span { display: inline; }
+      #line-copy.stack { color: #fca5a5; border-color: rgba(248, 113, 113, 0.5); }
+      #line-copy.done { color: #4ade80; border-color: rgba(74, 222, 128, 0.5); }
       pre#log .log-empty { color: var(--log-muted); padding: 30px 16px; text-align: center; border: 0; }
       pre#log::-webkit-scrollbar, main::-webkit-scrollbar { width: 10px; height: 10px; }
       pre#log::-webkit-scrollbar-thumb { background: #1f2735; border-radius: 10px; border: 2px solid var(--log-bg); }
@@ -873,10 +891,12 @@
             <input id="log-filter" placeholder="Filter lines…" aria-label="Filter log lines" />
             <label title="Keep scrolled to the newest line"><input type="checkbox" id="log-follow" checked /> Follow</label>
             <button class="small" id="log-errors" title="Only show error lines">Errors</button>
+            <button class="small" id="log-copy" title="Copy the lines shown (follows the filter and Errors) — or just your selection">Copy</button>
             <button class="small" id="log-clear" title="Clear this log">Clear</button>
           </div>
         </div>
         <pre id="log"></pre>
+        <button type="button" id="line-copy" hidden></button>
       </aside>
     </div>
 
@@ -1584,14 +1604,17 @@
         const filter = $('#log-filter').value.toLowerCase();
         const lines = (logs[selected] || '').split('\n');
         const out = [];
+        shown = [];
         for (const line of lines) {
           if (filter && !line.toLowerCase().includes(filter)) continue;
           const isErr = ERR.test(line);
           if (errorsOnly && !isErr) continue;
           const cls = isErr ? 'err' : WARN.test(line) ? 'warn' : /\[runner\]|^\$ /.test(line) ? 'runner' : /✓|successfully|Compiled|ready|Started/.test(line) ? 'ok' : '';
-          out.push(`<span${cls ? ` class="${cls}"` : ''}>${esc(line) || ' '}</span>`);
+          out.push(`<span data-i="${shown.length}"${cls ? ` class="${cls}"` : ''}>${esc(line) || ' '}</span>`);
+          shown.push(line);
         }
-        while (out.length && out[out.length - 1] === '<span> </span>') out.pop();
+        while (shown.length && !shown[shown.length - 1].trim()) { shown.pop(); out.pop(); }
+        hideLineCopy();
         const pre = $('#log');
         pre.innerHTML = out.length ? out.join('') : `<span class="log-empty">${filter || errorsOnly ? 'No matching lines' : 'Nothing logged yet'}</span>`;
         if ($('#log-follow').checked) pre.scrollTop = pre.scrollHeight;
@@ -1632,6 +1655,83 @@
         e.currentTarget.classList.toggle('on', errorsOnly);
         renderLog();
       };
+      // ── Copy: whole view, a selection, a line, or an error with its stack trace ──
+      let shown = []; // lines currently rendered (after filter / Errors)
+      // Lines that belong to the error above them: exception headers, `at …` frames, `Caused by:`, `... 12 more`, indented text.
+      const STACK = /^\s+at\s|^\s*\.\.\. \d+ (more|common frames)|^\s*Caused by:|^\s*Suppressed:|^\s{2,}\S|^\t|^[\w$.]+(Exception|Error|Throwable)\b/;
+      const logName = () => $('#log-select').selectedOptions[0]?.textContent || selected;
+      const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+      /** The line at `i`, plus — for an error — the stack-trace lines right after it. */
+      function blockAt(i) {
+        let end = i + 1;
+        if (ERR.test(shown[i])) while (end < shown.length && end - i < 400 && STACK.test(shown[end])) end++;
+        return shown.slice(i, end);
+      }
+      const selectionInLog = () => {
+        const sel = getSelection();
+        return sel && !sel.isCollapsed && $('#log').contains(sel.anchorNode) ? sel.toString() : '';
+      };
+      $('#log-copy').onclick = async (e) => {
+        const btn = e.currentTarget;
+        const picked = selectionInLog();
+        const text = picked || shown.join('\n');
+        if (!text.trim()) return toast('Nothing to copy');
+        if (!(await copyText(text))) return toast('Copy failed', 'error');
+        const n = text.split('\n').length;
+        toast(picked ? `Copied selection (${plural(n, 'line')})` : `Copied ${plural(n, 'line')} from ${logName()}`, 'ok');
+        btn.classList.add('copied');
+        btn.textContent = 'Copied ✓';
+        clearTimeout(btn._t);
+        btn._t = setTimeout(() => { btn.classList.toggle('copied', false); btn.textContent = 'Copy'; }, 1400);
+      };
+      // Keep a selection made in the log when pressing Copy.
+      $('#log-copy').addEventListener('mousedown', (e) => e.preventDefault());
+
+      const lineBtn = $('#line-copy');
+      const COPY_ICON = svg('<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>');
+      let hotLine = null;
+      function hideLineCopy() {
+        lineBtn.hidden = true;
+        hotLine?.classList.toggle('hot', false);
+        hotLine = null;
+      }
+      function showLineCopy(span) {
+        if (span === hotLine) return;
+        hotLine?.classList.toggle('hot', false);
+        hotLine = span;
+        span.classList.add('hot');
+        const n = blockAt(+span.dataset.i).length;
+        lineBtn.className = n > 1 ? 'stack' : '';
+        lineBtn.innerHTML = `${COPY_ICON}<span>${n > 1 ? `Copy error + stack (${n})` : 'Copy line'}</span>`;
+        lineBtn.title = n > 1 ? `Copy this error and its ${n - 1} stack-trace lines` : 'Copy this line';
+        const panel = $('#log-panel').getBoundingClientRect();
+        const r = span.getBoundingClientRect();
+        lineBtn.style.top = `${r.top - panel.top + Math.min(r.height, 20) / 2 - 11}px`;
+        lineBtn.hidden = false;
+      }
+      $('#log').addEventListener('mousemove', (e) => {
+        if (e.buttons) return; // selecting text — stay out of the way
+        const span = e.target.closest('#log > span[data-i]');
+        if (span && shown[+span.dataset.i]?.trim()) showLineCopy(span);
+      });
+      $('#log').addEventListener('scroll', hideLineCopy);
+      $('#log-panel').addEventListener('mouseleave', hideLineCopy);
+      lineBtn.addEventListener('mousedown', (e) => e.preventDefault());
+      lineBtn.onclick = async () => {
+        if (!hotLine) return;
+        const i = +hotLine.dataset.i;
+        const block = blockAt(i);
+        if (!(await copyText(block.join('\n')))) return toast('Copy failed', 'error');
+        for (const sp of [...$('#log').querySelectorAll('span[data-i]')].slice(i, i + block.length)) {
+          sp.classList.toggle('flash', false);
+          void sp.offsetWidth; // restart the flash
+          sp.classList.add('flash');
+        }
+        lineBtn.classList.add('done');
+        lineBtn.querySelector('span').textContent = block.length > 1 ? `Copied ${block.length} lines` : 'Copied';
+        toast(block.length > 1 ? `Copied error + ${plural(block.length - 1, 'stack line')}` : 'Line copied', 'ok');
+      };
+
       $('#log-clear').onclick = async () => {
         await fetch(`/api/logs/${selected}`, { method: 'DELETE' });
         logs[selected] = '';
