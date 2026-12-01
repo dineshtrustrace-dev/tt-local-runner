@@ -314,9 +314,13 @@ const hoopCheckedAt = new Map();
 const loginOf = (svc) => (svc.kind === 'hoop-login' ? svc : (svc.dependsOn || []).map((d) => services.get(d)).find((d) => d && d.kind === 'hoop-login'));
 
 /** Env for hoop commands: a login with `hoopHome` gets its own HOME, so its config/token don't clash with dev's. */
-function hoopEnv(svc) {
+function hoopEnv(svc, extra = {}) {
   const login = loginOf(svc);
-  return login && login.hoopHome ? { ...process.env, HOME: login.hoopHome } : process.env;
+  // The `open` shim comes first on PATH, so any browser hoop opens on its own (e.g. `hoop connect` hitting an
+  // expired token) loads in the background instead of stealing focus from the app you're working in.
+  const env = { ...process.env, PATH: `${SHIM_DIR}:${process.env.PATH}`, ...extra };
+  if (login && login.hoopHome) env.HOME = login.hoopHome;
+  return env;
 }
 
 async function refreshHoopLogin(login, force = false) {
@@ -516,8 +520,9 @@ const SHIM_DIR = path.join(LOG_DIR, '.shim');
 fs.mkdirSync(SHIM_DIR, { recursive: true });
 fs.writeFileSync(
   path.join(SHIM_DIR, 'open'),
-  '#!/bin/sh\n# Written by tt-local-runner: hands the hoop login URL to the runner instead of opening it.\n' +
-    'if [ -n "$TT_LOGIN_URL_FILE" ]; then printf \'%s\' "$1" > "$TT_LOGIN_URL_FILE"; exit 0; fi\nexec /usr/bin/open "$@"\n',
+  '#!/bin/sh\n# Written by tt-local-runner: hands the hoop login URL to the runner, or opens it without taking focus.\n' +
+    'if [ -n "$TT_LOGIN_URL_FILE" ]; then printf \'%s\' "$1" > "$TT_LOGIN_URL_FILE"; exit 0; fi\n' +
+    'if [ -n "$TT_OPEN_FOREGROUND" ]; then exec /usr/bin/open "$@"; fi\nexec /usr/bin/open -g "$@"\n',
   { mode: 0o755 }
 );
 const QUIET_LOGIN_MS = 12000; // longer than this = the sign-in page is waiting for you
@@ -568,6 +573,28 @@ on run argv
   return "missing"
 end run`;
 
+const CHROME_TAB_URL = `
+on run argv
+  set tid to (item 1 of argv) as integer
+  tell application "Google Chrome"
+    repeat with w in windows
+      repeat with t in tabs of w
+        if (id of t) = tid then return URL of t
+      end repeat
+    end repeat
+  end tell
+  return ""
+end run`;
+
+// Identity-provider pages: a background tab still sitting on one of these is waiting for you (passkey / password / MFA).
+const IDP_PAGE = /^https:\/\/(login\.microsoftonline\.com|login\.live\.com|login\.windows\.net|[\w.-]*okta\.com|accounts\.google\.com|[\w.-]*auth0\.com)\//i;
+
+/** Seconds since your last keystroke / mouse move (macOS HID idle time; no permission needed). */
+async function idleSeconds() {
+  const m = (await run('ioreg', ['-c', 'IOHIDSystem', '-d', '4', '-r', '-k', 'HIDIdleTime'])).stdout.match(/"HIDIdleTime"\s*=\s*(\d+)/);
+  return m ? Number(m[1]) / 1e9 : Infinity;
+}
+
 const CLOSE_CALLBACK_TABS = `
 tell application "Google Chrome"
   repeat with w in windows
@@ -599,7 +626,7 @@ async function backgroundLogin(login) {
   appendLog(login.id, `[runner] session expired — signing in quietly in a background tab`);
   appendLog(login.id, `$ ${HOOP} login`);
 
-  const child = spawn(HOOP, ['login'], { env: { ...hoopEnv(login), PATH: `${SHIM_DIR}:${process.env.PATH}`, TT_LOGIN_URL_FILE: urlFile } });
+  const child = spawn(HOOP, ['login'], { env: hoopEnv(login, { TT_LOGIN_URL_FILE: urlFile }) });
   child.stdout.on('data', (d) => appendLog(login.id, d.toString()));
   child.stderr.on('data', (d) => appendLog(login.id, d.toString()));
   const exited = new Promise((resolve) => {
@@ -620,18 +647,31 @@ async function backgroundLogin(login) {
   if (url) {
     tab = (await osa(CHROME_BG_TAB, [url])) || null;
     if (!tab) await run('open', ['-g', url]); // Chrome not open — let the default browser load it without focus
-    const quiet = await Promise.race([exited.then(() => true), sleep(QUIET_LOGIN_MS).then(() => false)]);
-    if (!quiet) {
-      // The sign-in page is waiting for you: bring exactly that tab forward, then hand focus back when done.
-      const prev = await frontApp();
-      st.loginNote = 'Needs you — finish signing in in the browser';
-      appendLog(login.id, '[runner] sign-in needs you (fingerprint / password) — bringing it to the front');
-      runnerLog(`${login.name}: sign-in needs you — bringing the browser tab to the front`);
-      notify('Hoop sign-in needs you', `${login.name}: confirm with your fingerprint or password in the browser.`);
-      if (tab) await osa(CHROME_TAB, [tab, 'focus']);
-      else await run('open', [url]);
-      const ok = await exited;
-      if (ok && prev && prev !== 'com.google.Chrome') await run('open', ['-b', prev]);
+    // Give SSO time to finish on its own. With a tab we can see where it is: only a tab still parked on the
+    // identity provider's page after QUIET_LOGIN_MS is waiting for you; anything else is just slow, so keep waiting.
+    const started = Date.now();
+    let needsYou = false;
+    while (!(await Promise.race([exited.then(() => true), sleep(1000).then(() => false)]))) {
+      if (Date.now() - started < QUIET_LOGIN_MS) continue;
+      if (!tab) { needsYou = true; break; }
+      const at = (await osa(CHROME_TAB_URL, [tab])) || '';
+      if (IDP_PAGE.test(at) || Date.now() - started > 60000) { needsYou = true; break; }
+    }
+    if (needsYou) {
+      // Tell you first, and never yank focus mid-typing: the tab comes forward once you pause for a moment.
+      st.loginNote = 'Needs you — confirm sign-in in the browser';
+      appendLog(login.id, '[runner] sign-in needs you (fingerprint / password) — will bring the tab forward when you pause typing');
+      runnerLog(`${login.name}: sign-in needs you (fingerprint / password)`);
+      notify('Hoop sign-in needs you', `${login.name}: the sign-in tab opens when you pause — confirm with your fingerprint or password.`);
+      let done = false;
+      while (!(done = await Promise.race([exited.then(() => true), sleep(500).then(() => false)])) && (await idleSeconds()) < 2.5);
+      if (!done) {
+        const prev = await frontApp();
+        if (tab) await osa(CHROME_TAB, [tab, 'focus']);
+        else await run('open', [url]);
+        const ok = await exited;
+        if (ok && prev && prev !== 'com.google.Chrome') await run('open', ['-b', prev]); // back to where you were
+      }
     }
   }
   const ok = await exited;
@@ -780,7 +820,7 @@ async function startService(id) {
         const login = loginQueue.then(async () => {
           await ensureHoopConfig(svc);
           appendLog(id, '[runner] opening browser for hoop login…');
-          await runLogged(id, HOOP, ['login'], { env: hoopEnv(svc) });
+          await runLogged(id, HOOP, ['login'], { env: hoopEnv(svc, { TT_OPEN_FOREGROUND: '1' }) }); // you clicked Log in
           await refreshHoopLogin(svc, true);
           if (hoopLoggedIn.get(id)) {
             await sleep(1500); // let the success page show briefly
