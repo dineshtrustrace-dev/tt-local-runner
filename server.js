@@ -369,10 +369,14 @@ async function reconnectHoop(svc) {
     r.nextAt = Date.now() + 5000; // re-checked cheaply; a successful login refreshes the status immediately
     if (config.hoopAutoLogin !== false && !autoLoginTried.has(login.id) && !state.get(login.id).busy) {
       autoLoginTried.add(login.id);
-      r.note = `${login.name} expired — opening browser login…`;
+      r.note = `${login.name} expired — signing in in the background…`;
       appendLog(id, `[runner] ${r.note}`);
-      runnerLog(`${svc.name} dropped: ${login.name} expired — opening browser login, will reconnect after`);
-      ensureUp(login.id).catch((e) => runnerLog(`✗ ${login.name} auto-login: ${e.message} — log in from its card to reconnect`));
+      runnerLog(`${svc.name} dropped: ${login.name} expired — signing in in the background, will reconnect after`);
+      startBackgroundLogin(login)
+        .then((ok) =>
+          runnerLog(ok ? `✓ ${login.name} renewed in the background` : `✗ ${login.name} sign-in did not finish — log in from its card to reconnect`)
+        )
+        .catch((e) => runnerLog(`✗ ${login.name} background sign-in: ${e.message}`));
     } else if (!state.get(login.id).busy) {
       r.note = `${login.name} expired — log in to reconnect`;
     }
@@ -502,6 +506,152 @@ async function appIcon(id, appDir) {
   return ok && fs.existsSync(png) ? png : null;
 }
 
+// ─── Background hoop login ──────────────────────────────────────────────
+// For auto-reconnects: `hoop login` starts the browser with `open <url>`. A shim `open` hands that URL to the runner,
+// which loads it in a background Chrome tab (no focus change). SSO usually completes there on its own; only when it
+// needs you (fingerprint / password) is that tab brought to the front — and afterwards you're sent back to the app you
+// were in.
+
+const SHIM_DIR = path.join(LOG_DIR, '.shim');
+fs.mkdirSync(SHIM_DIR, { recursive: true });
+fs.writeFileSync(
+  path.join(SHIM_DIR, 'open'),
+  '#!/bin/sh\n# Written by tt-local-runner: hands the hoop login URL to the runner instead of opening it.\n' +
+    'if [ -n "$TT_LOGIN_URL_FILE" ]; then printf \'%s\' "$1" > "$TT_LOGIN_URL_FILE"; exit 0; fi\nexec /usr/bin/open "$@"\n',
+  { mode: 0o755 }
+);
+const QUIET_LOGIN_MS = 12000; // longer than this = the sign-in page is waiting for you
+const LOGIN_GIVE_UP_MS = 5 * 60000;
+
+function osa(script, args = []) {
+  return new Promise((resolve) => {
+    const child = execFile('osascript', ['-', ...args], { timeout: 15000 }, (err, stdout) => resolve(err ? null : String(stdout).trim()));
+    child.stdin.end(script);
+  });
+}
+
+const CHROME_BG_TAB = `
+on run argv
+  if application "Google Chrome" is not running then return ""
+  tell application "Google Chrome"
+    if (count of windows) = 0 then return ""
+    set w to window 1
+    set keep to active tab index of w
+    set t to make new tab at end of tabs of w with properties {URL:(item 1 of argv)}
+    set active tab index of w to keep
+    return (id of t) as text
+  end tell
+end run`;
+
+const CHROME_TAB = `
+on run argv
+  set tid to (item 1 of argv) as integer
+  set mode to item 2 of argv
+  tell application "Google Chrome"
+    repeat with w in windows
+      set i to 0
+      repeat with t in tabs of w
+        set i to i + 1
+        if (id of t) = tid then
+          if mode is "close" then
+            close t
+          else
+            set active tab index of w to i
+            set index of w to 1
+            activate
+          end if
+          return "ok"
+        end if
+      end repeat
+    end repeat
+  end tell
+  return "missing"
+end run`;
+
+const CLOSE_CALLBACK_TABS = `
+tell application "Google Chrome"
+  repeat with w in windows
+    repeat with ti from (count of tabs of w) to 1 by -1
+      set u to URL of tab ti of w
+      if u starts with "http://127.0.0.1:3587" or u starts with "http://localhost:3587" then close tab ti of w
+    end repeat
+  end repeat
+end tell`;
+
+/** Bundle id of the app you're in right now (no permission prompt needed). */
+async function frontApp() {
+  const asn = (await run('lsappinfo', ['front'])).stdout.trim();
+  if (!asn) return null;
+  const m = (await run('lsappinfo', ['info', '-only', 'bundleid', asn])).stdout.match(/bundleID="([^"]+)"/i);
+  return m ? m[1] : null;
+}
+
+const notify = (title, text) =>
+  osa(`on run argv\n display notification (item 2 of argv) with title (item 1 of argv) sound name "Glass"\nend run`, [title, text]);
+
+/** Logs `login` in without taking focus; resolves true when the session is valid again. */
+async function backgroundLogin(login) {
+  const st = state.get(login.id);
+  const urlFile = path.join(LOG_DIR, `.login-url-${login.id}`);
+  fs.writeFileSync(urlFile, '');
+  await ensureHoopConfig(login);
+  st.loginNote = 'Signing in quietly in the background…';
+  appendLog(login.id, `[runner] session expired — signing in quietly in a background tab`);
+  appendLog(login.id, `$ ${HOOP} login`);
+
+  const child = spawn(HOOP, ['login'], { env: { ...hoopEnv(login), PATH: `${SHIM_DIR}:${process.env.PATH}`, TT_LOGIN_URL_FILE: urlFile } });
+  child.stdout.on('data', (d) => appendLog(login.id, d.toString()));
+  child.stderr.on('data', (d) => appendLog(login.id, d.toString()));
+  const exited = new Promise((resolve) => {
+    child.on('error', () => resolve(false));
+    child.on('close', (code) => resolve(code === 0));
+  });
+  const giveUp = setTimeout(() => child.kill(), LOGIN_GIVE_UP_MS);
+
+  // Wait for hoop to hand over the sign-in URL (or to fail before it gets there).
+  let url = '';
+  for (let i = 0; i < 60 && !url; i++) {
+    const done = await Promise.race([exited.then(() => true), sleep(250).then(() => false)]);
+    url = fs.readFileSync(urlFile, 'utf8').trim();
+    if (done && !url) break;
+  }
+
+  let tab = null;
+  if (url) {
+    tab = (await osa(CHROME_BG_TAB, [url])) || null;
+    if (!tab) await run('open', ['-g', url]); // Chrome not open — let the default browser load it without focus
+    const quiet = await Promise.race([exited.then(() => true), sleep(QUIET_LOGIN_MS).then(() => false)]);
+    if (!quiet) {
+      // The sign-in page is waiting for you: bring exactly that tab forward, then hand focus back when done.
+      const prev = await frontApp();
+      st.loginNote = 'Needs you — finish signing in in the browser';
+      appendLog(login.id, '[runner] sign-in needs you (fingerprint / password) — bringing it to the front');
+      runnerLog(`${login.name}: sign-in needs you — bringing the browser tab to the front`);
+      notify('Hoop sign-in needs you', `${login.name}: confirm with your fingerprint or password in the browser.`);
+      if (tab) await osa(CHROME_TAB, [tab, 'focus']);
+      else await run('open', [url]);
+      const ok = await exited;
+      if (ok && prev && prev !== 'com.google.Chrome') await run('open', ['-b', prev]);
+    }
+  }
+  const ok = await exited;
+  clearTimeout(giveUp);
+  if (tab) await osa(CHROME_TAB, [tab, 'close']);
+  await osa(CLOSE_CALLBACK_TABS);
+  st.loginNote = null;
+  await refreshHoopLogin(login, true);
+  return !!hoopLoggedIn.get(login.id);
+}
+
+/** Queues a background login for `login` (one browser login at a time — they share hoop's :3587 callback). */
+function startBackgroundLogin(login) {
+  const st = state.get(login.id);
+  st.busy = true;
+  const p = loginQueue.then(() => backgroundLogin(login)).finally(() => (st.busy = false));
+  loginQueue = p.catch(() => {});
+  return p;
+}
+
 // ─── Git ────────────────────────────────────────────────────────────────
 
 /** cwd → { branch, added, deleted } — uncommitted changes (staged + unstaged) vs HEAD. */
@@ -534,7 +684,7 @@ async function computeStatus(svc) {
   if (st.waitingFor) return set(st, 'starting', `Waiting for ${st.waitingFor}…`);
 
   if (svc.kind === 'hoop-login') {
-    if (st.busy) return set(st, 'starting', 'Waiting for browser login…');
+    if (st.busy) return set(st, 'starting', st.loginNote || 'Waiting for browser login…');
     if (!hoopLoggedIn.has(svc.id)) return set(st, 'starting', 'Checking…');
     return hoopLoggedIn.get(svc.id) ? set(st, 'running', 'Logged in') : set(st, 'stopped', 'Not logged in');
   }
@@ -569,7 +719,9 @@ async function computeStatus(svc) {
   if (st.busy) return set(st, 'starting', 'Starting…');
   if (svc.kind === 'hoop' && hoopWanted.has(svc.id)) {
     st.reconnecting = true;
-    return set(st, 'starting', (reconnects.get(svc.id) || {}).note || 'Connection dropped — reconnecting…');
+    const login = loginOf(svc);
+    const loginNote = login && state.get(login.id).loginNote;
+    return set(st, 'starting', loginNote ? `${login.name}: ${loginNote}` : (reconnects.get(svc.id) || {}).note || 'Connection dropped — reconnecting…');
   }
   if (st.lastExit && st.lastExit.code !== 0 && st.lastExit.signal == null) {
     return set(st, 'failed', `Exited with code ${st.lastExit.code} — check log`);
