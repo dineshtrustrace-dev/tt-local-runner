@@ -15,7 +15,7 @@ No `npm install` needed (Node 22, no dependencies).
 | -------- | ------------------------------------------------------------------------------ | ---------------------------------- |
 | Hoop     | Dev: login, MongoDB read (:27022) / write (:27018), Elasticsearch (:8999), Nexus (:8081) · QE: login, MongoDB read (:27023) / write (:27024) · Training: login, MongoDB RO (:27019) · Prod: login, MongoDB RO (:27020), Knit MongoDB RO (:27021) | `hoop login` / `hoop connect`      |
 | Podman   | docker-local: rabbitmq, etcd0-2 · redis: redis, redisinsight                   | `podman start/stop <container>`    |
-| Backend  | tt-service (:5001), tt-material-compliance (:8086), tt-pfd (:8091), smart-segregation API + UI (:3585, :4285) | `java -jar …` / `npm run start` |
+| Backend  | tt-service (:5001), tt-material-compliance (:8086), tt-pfd (:8091), tt-changestream-producer (mgmt :8083), tt-changestream-elasticsearch-consumer (:9000), tt-evidence (:8082), tt-smart-data-processor (:8000), smart-segregation API + UI (:3585, :4285) | `java -jar …` / `uvicorn` / `npm run start` |
 | Frontend | ui-real-time-coc (:4281-4284), ui-fashion-host (:4200)                         | `npm run start` / `npm run start:all` |
 
 - **Run & connect all** starts the cards ticked "in all", in order: hoop login → tunnels → containers → backends →
@@ -26,13 +26,20 @@ No `npm install` needed (Node 22, no dependencies).
   tt-material-compliance brings up hoop login → MongoDB, Elasticsearch, Nexus before it starts.
   The smart-segregation card (API + UI, `npm run start`) needs tt-service and tt-pfd, so starting it brings those up (and their deps) first.
 - Java cards build automatically if no jar exists; use **Build** to rebuild after pulling.
+- tt-changestream-producer, tt-changestream-elasticsearch-consumer, tt-evidence and tt-smart-data-processor need RabbitMQ
+  (and the changestream pair also etcd), so they bring up **docker-local** first. They start unticked "in all" — tick them on
+  the card to include them. The ES consumer writes to the shared dev Elasticsearch.
+- tt-smart-data-processor runs from its `.venv` (created with `python3.12` and `pip install -r requirements.txt` on first
+  start; **Build** reinstalls). The card sets `DEBUG_MODE=ON`, `MONGO_URI` (App DB port), `MONGO_DATABASE=tt_app` and
+  `EVIDENCE_BASE_URL=http://localhost:8082`; these override the repo's `.env`.
 - **IntelliJ** / **VS Code** on a card opens that repo in the editor. Java cards show IntelliJ and VS Code; the Node /
   Angular cards (smart-segregation, ui-real-time-coc, ui-fashion-host) show VS Code only. Override per card with `ides`
   in `config.js`.
 - MongoDB Dev and QE are split cards: a **Read** lane (`*-tt-app-ro`) and a **Write** lane (`*-tt-app-rw`), each with its
   own port, Connect button, log and "in all" switch. The top bar and the R/W meter show which side is connected. Pair
   tunnels with `pair` + `access` in `config.js`.
-- **App DB** (top bar) picks which MongoDB tt-service, tt-pfd, tt-material-compliance and smart-segregation use. They
+- **App DB** (top bar) picks which MongoDB tt-service, tt-pfd, tt-material-compliance, the changestream producer/consumer,
+  tt-evidence, tt-smart-data-processor and smart-segregation use. They
   always connect to `127.0.0.1:27000`, and the runner forwards that port to the picked tunnel (Dev/QE read or write,
   Training, Prod, Knit Prod). Picking one connects its tunnel (and hoop login) if needed and drops open connections, so
   the driver reconnects to the new DB. Restart a running service if you want it to drop cached data. The pick is kept

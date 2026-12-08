@@ -43,6 +43,11 @@ const MONGO_QE = { id: 'mongo-qe', name: 'MongoDB (QE)' };
 
 const MVN_FAST = 'mvn clean install -DskipTests -Dsonar.skip=true -Dfmt.skip=true';
 
+// Same build with IntelliJ's bundled Maven (falls back to `mvn` if IntelliJ isn't there). For repos whose pom the
+// Homebrew Maven (3.10+) rejects but IntelliJ accepts — e.g. a dependency declared twice, an error since 3.10.
+const IJ_MVN = '/Applications/IntelliJ IDEA.app/Contents/plugins/maven-plugin/lib/maven3/bin/mvn';
+const MVN_FAST_IJ = `{ M="${IJ_MVN}"; [ -x "$M" ] || M=mvn; "$M" clean install -DskipTests -Dsonar.skip=true -Dfmt.skip=true; }`;
+
 // App DB switch: the Java services always talk to MongoDB on this one port, and the runner forwards it to the
 // tunnel picked in the header ("App DB"). Set MONGODB_PORT=27000 once in IntelliJ and never touch it again.
 // `depId` in a card's `dependsOn` means "whichever MongoDB is picked"; `default` is used until you pick one.
@@ -342,6 +347,89 @@ module.exports = {
       build: MVN_FAST,
       cmd: javaStart({ jarDir: 'web-api/target', build: MVN_FAST, javaArgs: '-Dspring.profiles.active=dev -DDEBUG_MODE=ON' }),
       startTimeoutSec: 1200
+    },
+    {
+      id: 'tt-changestream-producer',
+      kind: 'process',
+      section: 'backend',
+      stage: 3,
+      name: 'producer',
+      detail: 'tt-changestream · mgmt :8083',
+      cwd: path.join(WS, 'tt-changestream-producer'),
+      dependsOn: ['mongo-active', 'docker-local'], // rabbitmq + etcd (resume tokens, leader election)
+      ports: [8083], // server.port is 0 (random), so the management port is the one to watch
+      env: {
+        ...JAVA_ENV,
+        // application-local.yml hardcodes 27018 — point it at the App DB switch like the other services
+        SPRING_DATA_MONGODB_URI: `mongodb://noop:noop@127.0.0.1:${MONGO_SWITCH.port}/tt_app?directConnection=true`,
+        MANAGEMENT_SERVER_PORT: '8083' // its default 8082 is tt-evidence's server port
+      },
+      build: MVN_FAST,
+      // pod.name is required: management.metrics.tags.pod is ${pod.name} with no default (IntelliJ passes it too)
+      cmd: javaStart({ jarDir: 'target', build: MVN_FAST, javaArgs: '-Dspring.profiles.active=local -DDEBUG_MODE=ON -Dpod.name=local-runner' }),
+      startTimeoutSec: 1200,
+      inAll: false
+    },
+    {
+      id: 'tt-changestream-es-consumer',
+      kind: 'process',
+      section: 'backend',
+      stage: 3,
+      name: 'consumer',
+      detail: 'tt-changestream · Elasticsearch',
+      cwd: path.join(WS, 'tt-changestream-elasticsearch-consumer'),
+      dependsOn: ['mongo-active', 'es', 'docker-local'],
+      ports: [9000, 9001],
+      env: JAVA_ENV,
+      build: MVN_FAST_IJ, // its pom declares commons-collections4 twice, which Homebrew Maven 3.10 refuses
+      cmd: javaStart({ jarDir: 'target', build: MVN_FAST_IJ, javaArgs: '-Dspring.profiles.active=local -DDEBUG_MODE=ON' }),
+      startTimeoutSec: 1200,
+      inAll: false
+    },
+    {
+      id: 'tt-evidence',
+      kind: 'process',
+      section: 'backend',
+      stage: 3,
+      name: 'tt-evidence',
+      detail: 'Spring profile: dev · SDP at :8000',
+      cwd: path.join(WS, 'tt-evidence'),
+      dependsOn: ['mongo-active', 'es', 'nexus', 'docker-local'], // rabbitmq: publishes SDP extraction requests
+      ports: [8082, 8092],
+      env: JAVA_ENV,
+      build: MVN_FAST,
+      cmd: javaStart({ jarDir: 'target', build: MVN_FAST, javaArgs: '-Dspring.profiles.active=dev -DDEBUG_MODE=ON' }),
+      startTimeoutSec: 1200,
+      inAll: false
+    },
+    {
+      id: 'tt-smart-data-processor',
+      kind: 'process',
+      section: 'backend',
+      stage: 3,
+      name: 'tt-smart-data-processor',
+      detail: 'FastAPI :8000 · health :8096',
+      cwd: path.join(WS, 'tt-smart-data-processor'),
+      dependsOn: ['mongo-active', 'docker-local'], // rabbitmq: consumes the SDP extraction lanes
+      ports: [8000],
+      env: {
+        DEBUG_MODE: 'ON', // read before .env is loaded — without it the app goes to etcd for its config
+        // Runner env wins over .env (load_dotenv doesn't override), so these replace its placeholders.
+        MONGO_URI: `mongodb://noop:noop@127.0.0.1:${MONGO_SWITCH.port}/?directConnection=true`,
+        MONGO_DATABASE: 'tt_app',
+        EVIDENCE_BASE_URL: 'http://localhost:8082',
+        MANAGEMENT_SERVER_PORT: '8096' // code default 8095 is tt-material-compliance's management port
+      },
+      // Creates the venv and installs requirements the first time; afterwards use Build to reinstall.
+      build: '[ -x .venv/bin/python ] || python3.12 -m venv .venv; .venv/bin/pip install -r requirements.txt',
+      cmd: [
+        'if [ ! -x .venv/bin/python ]; then echo "[runner] no .venv — creating it and installing requirements"; python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt || exit 1; fi',
+        'exec .venv/bin/python -m uvicorn main:app --host 127.0.0.1 --port 8000'
+      ].join('\n'),
+      ides: ['vscode'],
+      link: 'http://localhost:8000/docs',
+      startTimeoutSec: 300,
+      inAll: false
     },
     {
       id: 'smart-segregation',
