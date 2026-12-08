@@ -360,6 +360,8 @@ module.exports = {
       ports: [8083], // server.port is 0 (random), so the management port is the one to watch
       env: {
         ...JAVA_ENV,
+        // group_identifier in tt_indexer_config — picks the LIVE config this producer streams (yml default: -test)
+        SPRING_APPLICATION_NAME: 'tt-changestream-producer-dinesh',
         // application-local.yml hardcodes 27018 — point it at the App DB switch like the other services
         SPRING_DATA_MONGODB_URI: `mongodb://noop:noop@127.0.0.1:${MONGO_SWITCH.port}/tt_app?directConnection=true`,
         MANAGEMENT_SERVER_PORT: '8083' // its default 8082 is tt-evidence's server port
